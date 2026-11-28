@@ -62,8 +62,6 @@ from pathlib import Path
 BEGIN = "<!-- oagentkit:generated:begin -->"
 END = "<!-- oagentkit:generated:end -->"
 
-ORG_URL = "https://github.com/oagentkit"
-
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
 
@@ -72,7 +70,13 @@ DEFAULT_PROFILE = REPO_ROOT / "profile" / "README.md"
 DEFAULT_CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
 
 
-def load_modules(path: Path) -> list[dict]:
+def load_modules(path: Path) -> tuple[list[dict], str]:
+    """读数据源 → (modules, defaultOrg)。
+
+    `defaultOrg` 是链接的兜底 org；模块条目可带 `org` 字段覆盖
+    （goagent-kernel / goagent-runtime 已回迁 yi-nology）——链接必须指向真身，
+    否则门面页给的是跳转链，点进去 org 对不上。
+    """
     if not path.is_file():
         print(f"❌ 找不到矩阵数据源：{path}")
         raise SystemExit(1)
@@ -85,22 +89,26 @@ def load_modules(path: Path) -> list[dict]:
     if not mods:
         print(f"❌ {path} 里没有 modules")
         raise SystemExit(1)
-    return mods
+    return mods, str(data.get("defaultOrg") or "oagentkit")
 
 
-def build_table(modules: list[dict], indent: str = "  ") -> str:
+def build_table(modules: list[dict], default_org: str, indent: str = "  ") -> str:
     """由数据源生成分层表（tier 升序，同 tier 内按仓名字母序）。
 
     `indent` 是表格每行的前缀——profile 里这张表挂在列表项下（缩进 2 空格），
     生成物必须带同样的缩进，否则比对的是排版而不是分层。
+
+    链接 org 按模块条目的 `org` 字段（缺省 = defaultOrg）取，不写死单一 org。
     """
-    by_tier: dict[int, list[str]] = {}
+    by_tier: dict[int, list[tuple[str, str]]] = {}
     for m in modules:
-        by_tier.setdefault(int(m["tier"]), []).append(str(m["repo"]))
+        org = str(m.get("org") or default_org)
+        by_tier.setdefault(int(m["tier"]), []).append((str(m["repo"]), org))
     lines = ["| tier | 模块 |", "|---|---|"]
     for tier in sorted(by_tier):
         cells = " · ".join(
-            f"[{repo}]({ORG_URL}/{repo})" for repo in sorted(by_tier[tier])
+            f"[{repo}](https://github.com/{org}/{repo})"
+            for repo, org in sorted(by_tier[tier], key=lambda p: p[0])
         )
         lines.append(f"| {tier} | {cells} |")
     return "\n".join(indent + line for line in lines)
@@ -229,8 +237,8 @@ def main() -> int:
     matrix_path = Path(args.matrix).resolve()
     profile_path = Path(args.profile).resolve()
 
-    modules = load_modules(matrix_path)
-    expected = build_table(modules)
+    modules, default_org = load_modules(matrix_path)
+    expected = build_table(modules, default_org)
 
     if not profile_path.is_file():
         print(f"❌ 找不到 profile：{profile_path}")
