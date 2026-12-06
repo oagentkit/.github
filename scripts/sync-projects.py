@@ -184,6 +184,44 @@ def gh_json(argv: list[str], *, what: str = "") -> object:
         raise SyncError(f"{what or ' '.join(argv[:3])} 返回非 JSON：{out[:200]}（{e}）")
 
 
+def gh_list_all(path: str, *, what: str, jq_expr: str) -> list[dict]:
+    """REST 分页取**全量**列表（gh api --paginate），返回 JSON 数组。
+
+    为什么不用 `gh issue/pr list --limit N`：那个是**客户端截断**——到 N 就停，
+    剩下的真被丢掉（2026-12-07 实测：oagentkit/matrix-tools 共 201 张 PR，
+    --limit 200 恰好少 1 张 ⇒ 看板同步自检判红「疑似被截断」，
+    而那一批被丢的全是**旧** PR —— 看板条目其实早就在板上，
+    所以「同步没生效」是假象，真正坏掉的是「每天红一次」的自检）。
+
+    旧实现的截断判据是「返回条数 == 上限」——**不知道真实总数**⇒ 既说不清
+    少了几条，又会在某个仓再涨几条时长期红（这次就是 matrix-tools 涨到 201 张）。
+
+    ⇒ 改成 REST --paginate（跟 Link 头翻到最后一页）⇒ 取到的就是全量，
+    截断在构造上不再可能；读不到 / 翻页中途失败仍由 gh 的非零退出码
+    ⇒ SyncError ⇒ workflow 红掉（失败语义不变）。
+    ⇒ 原来的「条数 == 上限 ⇒ 判红」这条判据随之删除：**它判的是构造上
+    不再存在的状态**，留着就是一条永远会误报的假判据。
+
+    jq_expr 是**逐页**应用的（gh 的 --paginate 语义）⇒ 用 .[] 选出条目，
+    一行一个 JSON ⇒ 这里按行解析。
+    """
+    argv = ["api", "--paginate", path, "--jq", jq_expr]
+    p = subprocess.run(["gh", *argv], text=True, capture_output=True)
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout).strip()
+        raise SyncError(f"{what} 读取失败：{detail[:400]}")
+    out: list[dict] = []
+    for line in p.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError as e:
+            raise SyncError(f"{what} 返回非 JSON：{line[:200]}（{e}）")
+    return out
+
+
 def gh_text(argv: list[str], *, what: str = "") -> str:
     """跑 gh 并返回**原始文本**（不做 JSON 解析）。
 
@@ -1099,14 +1137,15 @@ def infer_module(repo: str, title: str) -> str:
 
 
 def list_org_repos() -> list[str]:
-    raw = gh_json(
-        ["repo", "list", ORG, "--limit", "200", "--json", "name,isArchived,hasIssuesEnabled"],
+    # 分页取全量（见 gh_list_all 的说明）：`gh repo list --limit 200` 同样是
+    # 客户端截断，org 仓涨过 200 个时同样会「漏采」⇒ 同一个坑不踩两次。
+    raw = gh_list_all(
+        f"orgs/{ORG}/repos?per_page=100",
         what=f"org {ORG} 仓列表",
+        jq_expr='.[] | {name, isArchived, hasIssuesEnabled}',
     )
     if not raw:
         raise SyncError(f"org {ORG} 仓列表为空")
-    if len(raw) >= 200:
-        raise SyncError(f"org {ORG} 仓列表达到 200 上限，疑似被截断")
     live = [r["name"] for r in raw if not r.get("isArchived")]
     skipped = len(raw) - len(live)
     if skipped:
@@ -1123,19 +1162,18 @@ def gather_org_items(repos: list[str]) -> tuple[list[dict], list[str]]:
     failures: list[str] = []
     for repo in repos:
         try:
-            issues = gh_json(
-                [
-                    "issue", "list", "-R", f"{ORG}/{repo}",
-                    "--state", "all", "--limit", str(PAGE_LIMIT),
-                    "--json", "number,title,state,url",
-                ],
+            # 分页取全量（见 gh_list_all 的说明）：REST 的 /issues 会把 PR 也算进来
+            # ⇒ 用 select(has("pull_request")|not) 排除，保持与 `gh issue list`
+            # 同一口径（否则一条 PR 会被当 issue 采信两次）。
+            issues = gh_list_all(
+                f"repos/{ORG}/{repo}/issues?state=all&per_page=100",
                 what=f"{repo} 的 issue 列表",
-            ) or []
+                jq_expr='.[] | select(has("pull_request")|not) '
+                        '| {number, title, state, url: .html_url}',
+            )
         except SyncError as e:
             failures.append(str(e))
             continue
-        if len(issues) >= PAGE_LIMIT:
-            failures.append(f"{repo}: issue 数达到上限 {PAGE_LIMIT}，疑似被截断")
         for i in issues:
             items.append(
                 {
@@ -1149,19 +1187,14 @@ def gather_org_items(repos: list[str]) -> tuple[list[dict], list[str]]:
             )
 
         try:
-            prs = gh_json(
-                [
-                    "pr", "list", "-R", f"{ORG}/{repo}",
-                    "--state", "all", "--limit", str(PAGE_LIMIT),
-                    "--json", "number,title,state,url",
-                ],
+            prs = gh_list_all(
+                f"repos/{ORG}/{repo}/pulls?state=all&per_page=100",
                 what=f"{repo} 的 PR 列表",
-            ) or []
+                jq_expr='.[] | {number, title, state, url: .html_url}',
+            )
         except SyncError as e:
             failures.append(str(e))
             continue
-        if len(prs) >= PAGE_LIMIT:
-            failures.append(f"{repo}: PR 数达到上限 {PAGE_LIMIT}，疑似被截断")
         for p in prs:
             items.append(
                 {
