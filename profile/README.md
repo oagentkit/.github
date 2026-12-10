@@ -2,16 +2,17 @@
 
 > **O**pen **A**gent **K**it — 开源 · 易用 · Agent / LLM 编排工具链（Go）
 
-**16 个独立发版的 Go 模块矩阵**，覆盖 Agent / LLM 编排全链路：模型客户端、MCP 工具池、
+**14 个独立发版的 Go 模块矩阵**，覆盖 Agent / LLM 编排全链路：模型客户端、MCP 工具池、
 安全围栏、技能库、知识检索、提示词上下文、Agent 编排、进程运行时、DB 队列。
 依赖严格自底向上、全矩阵无环；每仓独立 SemVer + 独立 CI，
 **不被最慢的那个依赖拖住升级节奏**。
 
-> **归属**：14 个模块仓在本 org；`goagent-kernel`（tier4 编排判据层）与
-> `goagent-runtime`（tier5 装配层）在姊妹 org [yi-nology](https://github.com/yi-nology)
-> 独立发版，同属本矩阵、同受矩阵门禁约束。
+> **归属**：14 个模块仓全部在本 org，各自独立发版、同受矩阵门禁约束。
+> 编排判据层（`goagent-kernel`）与装配层（`goagent-runtime`）两仓已在 2026-12-09
+> 按仓库所有者要求整体注销出本矩阵（回归姊妹 org [yi-nology](https://github.com/yi-nology)
+> 独立演进），不在本矩阵门禁覆盖范围内。
 
-- 🌐 **官方站点**：**https://oagentkit.github.io/** —— 架构总览 · 16 个模块页 · 指南 · 坑速查
+- 🌐 **官方站点**：**https://oagentkit.github.io/** —— 架构总览 · 14 个模块页 · 指南 · 坑速查
 - 📦 **模块矩阵**（按 tier 自底向上；**层 = 依赖地板**）：
 
   <!-- oagentkit:generated:begin -->
@@ -21,8 +22,6 @@
   | 1 | [promptx](https://github.com/oagentkit/promptx) |
   | 2 | [llm](https://github.com/oagentkit/llm) · [mcpkit](https://github.com/oagentkit/mcpkit) · [obs](https://github.com/oagentkit/obs) · [queue](https://github.com/oagentkit/queue) · [rag](https://github.com/oagentkit/rag) · [skillkit](https://github.com/oagentkit/skillkit) · [toolgate](https://github.com/oagentkit/toolgate) · [tools](https://github.com/oagentkit/tools) |
   | 3 | [agent](https://github.com/oagentkit/agent) |
-  | 4 | [goagent-kernel](https://github.com/yi-nology/goagent-kernel) |
-  | 5 | [goagent-runtime](https://github.com/yi-nology/goagent-runtime) |
 <!-- oagentkit:generated:end -->
 
   上表逐仓对齐 [`matrix-tools/modules.json`](https://github.com/oagentkit/matrix-tools)（矩阵单一数据源），
@@ -59,7 +58,6 @@
   go get github.com/oagentkit/agent@latest      # Agent 编排：ReAct / 反思 / 路由 / 黑板
   go get github.com/oagentkit/mcpkit@latest     # MCP 工具池：客户端 / 目录 / 建连单飞
   go get github.com/oagentkit/guardx@latest     # 安全围栏：脱敏 / 出口 SSRF / 许可判定
-  go get github.com/yi-nology/goagent-kernel@latest  # 多智能体编排内核（tier4）
   ```
 
   **不要引门面仓 [`oagentkit/agentkit`](https://github.com/oagentkit/agentkit)** —— 它已于
