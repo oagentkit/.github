@@ -126,23 +126,41 @@ def _is_transient(detail: str) -> bool:
     return any(m in d for m in markers)
 
 
+def _run_gh_with_retry(args: list[str], *, retries: int = 3) -> subprocess.CompletedProcess:
+    """跑 gh，瞬时错误按 2s/6s 退避重试；返回**最后一次**的 CompletedProcess。
+
+    不抛错：由调用方按各自既有错误文案（「读取失败：」/「失败：」）判定并抛
+    SyncError。**所有** gh 调用（`_run_gh` / `gh_json` / `gh_list_all` /
+    `gh_text` 以及内联的 GraphQL 调用）都必须走这里——实测 2026-12-18
+    19:05Z「大盘同步」run 50367428177：4 个仓的 issue 列表回 HTTP 503，
+    而 `gh_list_all` 当时直接裸 `subprocess.run` ⇒ 一次都没重试 ⇒ 整轮红。
+    """
+    last = ""
+    p: subprocess.CompletedProcess | None = None
+    for attempt in range(retries):
+        p = subprocess.run(["gh", *args], text=True, capture_output=True)
+        if p.returncode == 0:
+            return p
+        last = (p.stderr or p.stdout).strip()
+        if attempt == retries - 1 or not _is_transient(last):
+            break
+        wait = 2 * (3 ** attempt)
+        print(f"  · 瞬时错误（{last[:100]}），{wait}s 后重试（{attempt + 1}/{retries - 1}）")
+        time.sleep(wait)
+    assert p is not None
+    return p
+
+
 def _run_gh(args: list[str], *, what: str, retries: int = 3) -> str:
     """跑 gh，遇到瞬时错误按 2s/6s 退避重试；返回 stdout。
 
     非瞬时错误立刻抛 SyncError——**不吞错**：门禁要能指到真正的原因。
     """
-    last = ""
-    for attempt in range(retries):
-        p = subprocess.run(["gh", *args], text=True, capture_output=True)
-        if p.returncode == 0:
-            return p.stdout
+    p = _run_gh_with_retry(args, retries=retries)
+    if p.returncode != 0:
         last = (p.stderr or p.stdout).strip()
-        if attempt == retries - 1 or not _is_transient(last):
-            raise SyncError(f"{what} 失败：{last[:500]}")
-        wait = 2 * (3 ** attempt)
-        print(f"  · 瞬时错误（{last[:100]}），{wait}s 后重试（{attempt + 1}/{retries - 1}）")
-        time.sleep(wait)
-    raise SyncError(f"{what} 失败：{last[:500]}")  # pragma: no cover
+        raise SyncError(f"{what} 失败：{last[:500]}")
+    return p.stdout
 
 
 def gql_batch(mutations: list[str], *, chunk: int = 20) -> list[dict]:
@@ -171,7 +189,7 @@ def gql_batch(mutations: list[str], *, chunk: int = 20) -> list[dict]:
 
 
 def gh_json(argv: list[str], *, what: str = "") -> object:
-    p = subprocess.run(["gh", *argv], text=True, capture_output=True)
+    p = _run_gh_with_retry(argv)
     if p.returncode != 0:
         detail = (p.stderr or p.stdout).strip()
         raise SyncError(f"{what or ' '.join(argv[:3])} 读取失败：{detail[:400]}")
@@ -206,7 +224,7 @@ def gh_list_all(path: str, *, what: str, jq_expr: str) -> list[dict]:
     一行一个 JSON ⇒ 这里按行解析。
     """
     argv = ["api", "--paginate", path, "--jq", jq_expr]
-    p = subprocess.run(["gh", *argv], text=True, capture_output=True)
+    p = _run_gh_with_retry(argv)
     if p.returncode != 0:
         detail = (p.stderr or p.stdout).strip()
         raise SyncError(f"{what} 读取失败：{detail[:400]}")
@@ -235,7 +253,7 @@ def gh_text(argv: list[str], *, what: str = "") -> str:
     这条 API 路径只有 CI 才执行得到 → 「本地全绿、CI 必红」。
     所以取文件内容这类**非 JSON 输出**必须走 gh_text。
     """
-    p = subprocess.run(["gh", *argv], text=True, capture_output=True)
+    p = _run_gh_with_retry(argv)
     if p.returncode != 0:
         detail = (p.stderr or p.stdout).strip()
         raise SyncError(f"{what or ' '.join(argv[:3])} 读取失败：{detail[:400]}")
@@ -611,9 +629,8 @@ def _board_membership_batched(specs: list[tuple[str, str, int, bool]],
                 f'nodes {{ id project {{ id }} }} }} }} }}'
             )
         query = "query {\n" + "\n".join(parts) + "\n}"
-        p = subprocess.run(
-            ["gh", "api", "graphql", "-f", f"query={query}"],
-            text=True, capture_output=True,
+        p = _run_gh_with_retry(
+            ["api", "graphql", "-f", f"query={query}"],
         )
         if p.returncode != 0:
             raise SyncError(
@@ -703,9 +720,8 @@ def fetch_item_fields(item_ids: list[str], *, chunk: int = 20) -> dict[str, dict
             for i, iid in enumerate(group)
         ]
         query = "query {\n" + "\n".join(parts) + "\n}"
-        p = subprocess.run(
-            ["gh", "api", "graphql", "-f", f"query={query}"],
-            text=True, capture_output=True,
+        p = _run_gh_with_retry(
+            ["api", "graphql", "-f", f"query={query}"],
         )
         if p.returncode != 0:
             raise SyncError(
@@ -884,10 +900,8 @@ def set_field(pid: str, item_id: str, field_id: str, *, option_id: str | None = 
 
 def add_url(pid: str, url: str) -> str:
     repo, num, kind = parse_github_url(url)
-    node = subprocess.run(
-        ["gh", "api", f"repos/{repo}/{kind}/{num}", "--jq", ".node_id"],
-        text=True,
-        capture_output=True,
+    node = _run_gh_with_retry(
+        ["api", f"repos/{repo}/{kind}/{num}", "--jq", ".node_id"],
     )
     if node.returncode != 0:
         raise SyncError(f"取不到条目 node_id：{url}（{(node.stderr or node.stdout).strip()[:200]}）")
@@ -919,10 +933,8 @@ def resolve_node_ids(urls: list[str], *, chunk: int = 20) -> list[str | None]:
             for i, (o, n, num, f) in enumerate(group)
         ]
         query = "query {\n" + "\n".join(parts) + "\n}"
-        p = subprocess.run(
-            ["gh", "api", "graphql", "-f", f"query={query}"],
-            text=True,
-            capture_output=True,
+        p = _run_gh_with_retry(
+            ["api", "graphql", "-f", f"query={query}"],
         )
         if p.returncode != 0:
             raise SyncError(f"批量取 node_id 失败：{(p.stderr or p.stdout).strip()[:400]}")
@@ -1967,6 +1979,95 @@ def selftest_board_read() -> int:
     return 0
 
 
+def selftest_gh_retry() -> int:
+    """gh 读取路径的瞬时故障重试自测（离线，不联网、不需要 token）。
+
+    2026-12-18 19:05Z 实测（oagentkit/.github 大盘同步 run 50367428177）：
+    4 个仓的 issue 列表回 HTTP 503，而 `gh_list_all` 当时直接裸
+    `subprocess.run` ⇒ 一次都没重试 ⇒ 整轮红。
+    判据：用 PATH 前置的假 gh 证明 ① 503 会重试（调用 2 次、拿到结果）；
+    ② 404 不重试（调用 1 次、抛 SyncError）。
+    """
+    import os
+    import shutil
+    import tempfile
+
+    print("=== selftest：gh 读取路径的瞬时重试 ===")
+    fails: list[str] = []
+
+    def run_probe(stderr_msg: str, fail_times: int) -> tuple[list[dict] | None, str, int, list[float]]:
+        tmp = tempfile.mkdtemp(prefix="fake-gh-retry-")
+        try:
+            counter = Path(tmp) / "calls"
+            body = f"""#!/bin/sh
+n=0
+if [ -f "{counter}" ]; then n=$(cat "{counter}"); fi
+n=$((n+1))
+echo "$n" > "{counter}"
+if [ "$n" -le {fail_times} ]; then
+  echo '{stderr_msg}' >&2
+  exit 1
+fi
+echo '{{"number":1,"title":"x","state":"OPEN","html_url":"https://github.com/oagentkit/x/issues/1"}}'
+"""
+            fake = Path(tmp) / "gh"
+            fake.write_text(body, encoding="utf-8")
+            fake.chmod(0o755)
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{tmp}{os.pathsep}{old_path}"
+            waits: list[float] = []
+            real_sleep = time.sleep
+            raised = ""
+            out = None
+            try:
+                time.sleep = lambda sec: waits.append(sec)
+                try:
+                    out = gh_list_all(
+                        "repos/oagentkit/x/issues?state=all&per_page=100",
+                        what="probe 的 issue 列表",
+                        jq_expr=".[]",
+                    )
+                except SyncError as exc:
+                    raised = str(exc)
+            finally:
+                time.sleep = real_sleep
+                os.environ["PATH"] = old_path
+            calls = int(counter.read_text().strip()) if counter.exists() else 0
+            return out, raised, calls, waits
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # ① 503 ⇒ 重试一次后成功（调用 2 次、解析出 1 条）
+    out, raised, calls, waits = run_probe(
+        "gh: No server is currently available to service your request. (HTTP 503)", 1
+    )
+    if raised:
+        fails.append(f"503 重试探针：期望成功，实得 SyncError：{raised[:160]}")
+    if calls != 2:
+        fails.append(f"503 重试探针：gh 被调用 {calls} 次，期望 2 次（1 次 = 没重试）")
+    if not out or len(out) != 1:
+        fails.append(f"503 重试探针：解析结果 {out!r}，期望 1 条")
+    if not waits or min(waits) < 2:
+        fails.append(f"503 重试探针：等待 {waits!r} 秒，期望 ≥2s 退避")
+
+    # ② 404 ⇒ 不重试（调用 1 次、抛 SyncError）
+    _out2, raised2, calls2, _waits2 = run_probe(
+        "gh: Not Found (HTTP 404)", 9
+    )
+    if calls2 != 1:
+        fails.append(f"404 反向探针：gh 被调用 {calls2} 次，期望 1 次（真错不该重试）")
+    if "读取失败" not in raised2:
+        fails.append(f"404 反向探针：期望 `读取失败` SyncError，实得 {raised2[:120]!r}")
+
+    if fails:
+        print("❌ gh 重试自测失败：")
+        for f in fails:
+            print(f"   - {f}")
+        return 1
+    print("✅ gh 重试自测通过（503 重试后成功 / 404 不重试 / 退避生效）")
+    return 0
+
+
 def selftest() -> int:
     """自测：强制走 **API 路径** 取模块清单，并验证它是可解析的 JSON。
 
@@ -2105,9 +2206,11 @@ def main() -> int:
 
     try:
         if args.selftest:
-            return selftest()
+            rc = selftest()
+            return rc if rc else selftest_gh_retry()
         if args.selftest_board:
-            return selftest_board_read()
+            rc = selftest_board_read()
+            return rc if rc else selftest_gh_retry()
         if args.link:
             link_item(args.link, args.state)
             print("\nOK")
